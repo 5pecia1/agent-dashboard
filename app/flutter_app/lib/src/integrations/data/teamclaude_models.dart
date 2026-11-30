@@ -124,6 +124,19 @@ class TeamClaudeAccount {
     final scopedFable = fable is Map
         ? TeamClaudeLimit.fromValues(fable['utilization'], fable['resetAt'])
         : null;
+    final limits = {
+      for (final bucket in TeamClaudeBucket.values)
+        bucket: TeamClaudeLimit.fromValues(
+          quota[bucket.wireKey],
+          quota['${bucket.wireKey}Reset'],
+        ),
+    };
+    // Prefer a valid dedicated reading: response headers refresh it between
+    // usage probes, while scopedWeekly can still hold the previous probe.
+    if (limits[TeamClaudeBucket.fable]!.utilization == null &&
+        scopedFable?.utilization != null) {
+      limits[TeamClaudeBucket.fable] = scopedFable!;
+    }
     final tier = summary?['tier'];
     final weight = tier is Map ? tier['weight'] : null;
     final rateTier = tier is Map ? tier['rateLimitTier'] : null;
@@ -143,17 +156,7 @@ class TeamClaudeAccount {
               weight > 0
           ? weight.toDouble()
           : null,
-      limits: Map.unmodifiable({
-        for (final bucket in TeamClaudeBucket.values)
-          bucket:
-              bucket == TeamClaudeBucket.fable &&
-                  scopedFable?.utilization != null
-              ? scopedFable!
-              : TeamClaudeLimit.fromValues(
-                  quota[bucket.wireKey],
-                  quota['${bucket.wireKey}Reset'],
-                ),
-      }),
+      limits: Map.unmodifiable(limits),
     );
   }
 }
