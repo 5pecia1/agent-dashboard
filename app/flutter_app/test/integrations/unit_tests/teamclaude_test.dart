@@ -165,6 +165,63 @@ void main() {
     );
   });
 
+  test('Fable 전용 사용률과 리셋은 갱신이 늦은 scoped 값보다 우선한다', () {
+    for (final (usage, scopedUsage) in [
+      (0.01, 0.99),
+      (0.65, 0.01),
+      (0.0, 0.99),
+    ]) {
+      for (final reset in [2000000000000, null]) {
+        final account = TeamClaudeAccount.fromJson(
+          {
+            'name': 'max',
+            'provider': 'anthropic',
+            'quota': {
+              'unified7dFable': usage,
+              'unified7dFableReset': reset,
+              'scopedWeekly': {
+                'fable': {'utilization': scopedUsage, 'resetAt': 1900000000000},
+              },
+            },
+          },
+          summary: {
+            'tier': {'weight': 20},
+          },
+        );
+        final limit = account.limits[TeamClaudeBucket.fable]!;
+        expect(limit.utilization, usage);
+        expect(limit.resetAt?.millisecondsSinceEpoch, reset);
+        expect(
+          TeamClaudeTotal(
+            [account],
+            TeamClaudeBucket.fable,
+            weighted: true,
+          ).usedPercent,
+          (usage * 100).round(),
+        );
+      }
+    }
+  });
+
+  test('Fable 전용 값이 없거나 유효하지 않으면 명시 scoped 값으로 보완한다', () {
+    for (final usage in [null, '0.01', double.nan, -0.1, 1.1]) {
+      final account = TeamClaudeAccount.fromJson({
+        'name': 'max',
+        'provider': 'anthropic',
+        'quota': {
+          'unified7dFable': usage,
+          'unified7dFableReset': 1900000000000,
+          'scopedWeekly': {
+            'fable': {'utilization': 0.58, 'resetAt': 2000000000000},
+          },
+        },
+      });
+      final limit = account.limits[TeamClaudeBucket.fable]!;
+      expect(limit.utilization, 0.58);
+      expect(limit.resetAt?.millisecondsSinceEpoch, 2000000000000);
+    }
+  });
+
   test('비어 있는 scoped 한도는 유효한 전용 값으로 보완하고 큰 가중치도 유한한 비율을 만든다', () {
     final account = TeamClaudeAccount.fromJson(
       {
