@@ -577,5 +577,58 @@ class OpenCodePluginTranslationTests(unittest.TestCase):
             "SETUP_SH_PATH", original, original.replace('opencode-plugin.mjs', ''), "setup.sh")
 
 
+class SessionEndDeliveryTests(unittest.TestCase):
+    """agent-event-hook.sh의 SessionEnd 경로가 정본 hook_contract.session_end_delivery를 따르는가."""
+
+    def assert_hook_change_fails(self, original, changed, message="."):
+        checker = load()
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "agent-event-hook.sh"
+            text = checker.AGENT_EVENT_HOOK_PATH.read_text()
+            self.assertIn(original, text)
+            path.write_text(text.replace(original, changed))
+            with patch.object(checker, "AGENT_EVENT_HOOK_PATH", path):
+                with self.assertRaisesRegex(checker.CheckFailure, message):
+                    checker.check_session_end_delivery(checker.load_canonical())
+
+    def test_passes_with_canonical_contract(self):
+        checker = load()
+        self.assertIsInstance(checker.check_session_end_delivery(checker.load_canonical()), str)
+
+    def test_skips_when_pinned_contract_lacks_rule(self):
+        checker = load()
+        contract = checker.load_canonical()
+        del contract["hook_contract"]["session_end_delivery"]
+        result = checker.check_session_end_delivery(contract)
+        self.assertIsInstance(result, tuple)
+        self.assertTrue(result[1])
+
+    def test_contract_budget_drift_fails(self):
+        checker = load()
+        contract = checker.load_canonical()
+        contract["hook_contract"]["session_end_delivery"]["flusher_budget_seconds"] += 1
+        with self.assertRaisesRegex(checker.CheckFailure, "FLUSHER_BUDGET_SECONDS"):
+            checker.check_session_end_delivery(contract)
+
+    def test_budget_must_stay_below_stale_lock(self):
+        self.assert_hook_change_fails("LOCK_STALE_SECONDS=30\n", "LOCK_STALE_SECONDS=20\n", "stale")
+
+    def test_sending_before_spooling_fails(self):
+        self.assert_hook_change_fails(
+            '  spool_session_end "$PAYLOAD"\n  spawn_spool_flusher',
+            '  send_payload "$PAYLOAD"\n  spawn_spool_flusher', "exit 0")
+
+    def test_waiting_for_lock_or_skipping_repair_fails(self):
+        self.assert_hook_change_fails(
+            '  if mkdir "$LOCK_DIR" 2>/dev/null; then\n    LOCK_OWNED=1\n',
+            '  if acquire_lock; then\n', "spool_session_end")
+
+    def test_flusher_in_hook_session_fails(self):
+        self.assert_hook_change_fails("start_new_session=True", "start_new_session=False", "setsid")
+
+    def test_missing_repair_fails(self):
+        self.assert_hook_change_fails('&& ! spool_append_line "$INPUT"; then', '&& false; then', "다시 붙인다")
+
+
 if __name__ == "__main__":
     unittest.main()

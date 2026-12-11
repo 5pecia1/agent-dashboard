@@ -4,6 +4,9 @@
 #   source: claude-code | codex | devin | antigravity | opencode, 기본값 claude-code
 #   event:  antigravity 전용. agy는 stdin에 이벤트 이름을 싣지 않아서 hooks.json 명령이
 #           두 번째 인자로 넘긴다(PreInvocation | PreToolUse | PostToolUse | Stop).
+# 내부용: agent-event-hook.sh --flush-spool [event_id]
+#   SessionEnd hook이 띄우는 분리된 스풀 재전송기다. event_id가 있으면 stdin에서 되살릴 payload를
+#   읽는다(빈 입력일 수 있다. event_id가 없으면 stdin을 읽지 않는다). 아래 SessionEnd 분기와 drain_spool 참고.
 # OpenCode는 네이티브 hook이 없다. 전역 플러그인(opencode-plugin.mjs)이 OpenCode 이벤트를 계약
 # 어휘로 번역한 평탄한 stdin JSON(session_id, cwd, hook_event_name, prompt?, message?, opencode{})
 # 을 만들어 이 스크립트를 `opencode` 인자로 부른다. 그래서 claude-code와 같은 읽기 경로를 탄다.
@@ -30,6 +33,13 @@ trap '[ "${LOCK_OWNED:-0}" = 1 ] && rmdir "$LOCK_DIR" 2>/dev/null; exit 0' EXIT
 trap 'exit 0' TERM INT HUP
 
 SOURCE="${1:-claude-code}"
+# 분리된 스풀 재전송기로 실행됐는가(spawn_spool_flusher가 띄운다). 두 번째 인자는 그 SessionEnd의 event_id다.
+SPOOL_FLUSHER=0
+FLUSHER_EVENT_ID=""
+if [ "$SOURCE" = "--flush-spool" ]; then
+  SPOOL_FLUSHER=1
+  FLUSHER_EVENT_ID="${2:-}"
+fi
 # Grok은 ~/.claude/settings.json의 claude-code 훅을 실행하면서 GROK_HOOK_EVENT를 넣는다.
 # Claude Code는 이 변수를 넣지 않는다. 부모 셸에 변수가 남아 있어도 Codex·Devin 인자는 유지한다.
 if [ "$SOURCE" = "claude-code" ] && [ -n "${GROK_HOOK_EVENT:-}" ]; then
@@ -87,6 +97,9 @@ CURL_MAX_TIME=2
 RAW_MAX_BYTES=4096
 LOCK_RETRY_MAX=20
 LOCK_STALE_SECONDS=30
+# 분리된 재전송기가 스풀을 비우려고 쓰는 시간(초). 락을 못 잡으면 이 안에서 다시 시도한다.
+# LOCK_STALE_SECONDS보다 짧아서, 재전송기가 시작할 때 막 잡힌 남의 락을 stale로 보고 지우는 일은 없다.
+FLUSHER_BUDGET_SECONDS=20
 # Antigravity 전용 시간 예산(초, hook 시작부터). agy는 hook이 끝날 때까지 실행을 멈추고
 # 10초에 끊는다. 스풀 재전송과 락 대기는 4초가 지나면 새로 시작하지 않고(계약 rules),
 # 이번 이벤트 전송은 5초가 지나면 시작하지 않고 스풀에 남긴다. curl 한 번이 최대
@@ -106,8 +119,15 @@ HOOK_REV="__MY_DASHBOARD_HOOK_REV__"
 # send_payload가 남기는 마지막 응답 코드(연결 실패·시간 초과는 000). 환경변수로 물려받은 값이
 # antigravity_spool_behind 판정에 새지 않게 비워 두고 시작한다.
 LAST_SEND_CODE=""
+# flush_spool이 남기는 이번 재전송의 결과(empty | busy | sent | stopped). drain_spool이 본다.
+FLUSH_RESULT=""
 
-INPUT="$(cat 2>/dev/null)"
+# 분리된 재전송기는 되살릴 SessionEnd payload를 stdin으로 받는다(hook이 락 없이 붙였을 때만, 아니면
+# 빈 입력). event_id 없이 실행됐으면 stdin을 읽지 않는다(손으로 실행했을 때 터미널 입력을 기다리지 않게).
+INPUT=""
+if [ "$SPOOL_FLUSHER" = 0 ] || [ -n "$FLUSHER_EVENT_ID" ]; then
+  INPUT="$(cat 2>/dev/null)"
+fi
 
 mkdir -p "$STATE_DIR" "$HEARTBEAT_DIR" 2>/dev/null
 
@@ -233,7 +253,7 @@ trim_spool() {
 
 # 한 줄(이미 완성된 JSON payload)을 스풀에 append한다.
 # 단일 write(짧은 한 줄)는 O_APPEND 하에서 원자적이라고 보고 락 없이 붙인다.
-# 락은 크기를 다시 쓰는 trim/flush에서만 쓴다.
+# 락은 크기를 다시 쓰는 trim/flush에서만 쓴다(SessionEnd 줄만 예외 - spool_session_end).
 # 상세 입력은 명시적으로 켠 경우만 전송한다. 별칭은 프로젝트·호스트 메타데이터를 대체한다.
 privacy_payload() {
   printf '%s' "$1" | jq -c \
@@ -251,6 +271,34 @@ append_spool() {
   [ -n "$payload" ] || return 0
   printf '%s\n' "$payload" >> "$SPOOL_FILE" 2>/dev/null
   trim_spool
+}
+
+# 수집 설정을 적용한 한 줄을 스풀 끝에 붙인다(락·trim 없음). 붙이지 못하면 0이 아닌 값을 돌려준다.
+spool_append_line() {
+  local payload
+  payload="$(privacy_payload "$1")" || return 1
+  [ -n "$payload" ] || return 1
+  printf '%s\n' "$payload" >> "$SPOOL_FILE" 2>/dev/null
+}
+
+# SessionEnd 줄을 스풀 끝에 붙인다. 락 없는 append는 다른 hook의 재작성이 꼬리를 읽은 뒤 mv하기 전
+# 순간(flush_spool의 tail과 mv 사이)에 붙으면 그 mv에 덮여 사라진다. 그래서 락이 비어 있으면 한 번만
+# 잡아(기다리지 않는다) 그 안에서 붙인다 - 그러면 덮일 수 없다. 락이 잡혀 있으면 append_spool과 같이
+# 락 없이 붙이고, 재전송기가 확인해 되살리도록 SESSION_END_REPAIR_PAYLOAD에 payload를 남긴다.
+# trim은 하지 않는다 - 락 대기(최대 약 1초)는 재전송기가 맡는다.
+spool_session_end() {
+  SESSION_END_REPAIR_PAYLOAD="$1"
+  local line
+  line="$(privacy_payload "$1")" || return 0
+  [ -n "$line" ] || return 0
+  if mkdir "$LOCK_DIR" 2>/dev/null; then
+    LOCK_OWNED=1
+    printf '%s\n' "$line" >> "$SPOOL_FILE" 2>/dev/null && SESSION_END_REPAIR_PAYLOAD=""
+    release_lock
+  else
+    printf '%s\n' "$line" >> "$SPOOL_FILE" 2>/dev/null
+  fi
+  return 0
 }
 
 # payload 한 개를 서버로 보낸다. 2xx면 성공(중복 응답도 2xx라 성공으로 친다).
@@ -275,14 +323,19 @@ send_payload() {
 # Antigravity hook은 시간 예산(4초)이 지나면 새 재전송을 시작하지 않고 남은 줄을 다음 hook에
 # 넘긴다. 실패 없이 느리기만 한 서버(요청마다 2초 가까이)에 50줄을 다 보내면 agy의 10초
 # 제한을 넘겨 사용자의 agy 실행이 중단되기 때문이다.
+# 결과는 FLUSH_RESULT에 남긴다: empty(보낼 줄 없음) | busy(락을 못 잡음) | sent(가져간 줄을 모두
+# 보냄) | stopped(실패나 예산으로 멈춤).
 flush_spool() {
+  FLUSH_RESULT=empty
   [ -f "$SPOOL_FILE" ] || return 0
+  FLUSH_RESULT=busy
   acquire_lock || return 0
 
   local total
   total="$(wc -l < "$SPOOL_FILE" 2>/dev/null | tr -d ' ')"
   [ -z "$total" ] && total=0
   if [ "$total" -eq 0 ]; then
+    FLUSH_RESULT=empty
     release_lock
     return 0
   fi
@@ -295,15 +348,18 @@ flush_spool() {
 
   local stop_on_failure=0
   local line
+  FLUSH_RESULT=sent
   while IFS= read -r line || [ -n "$line" ]; do
     [ -z "$line" ] && continue
     if [ "$stop_on_failure" -eq 1 ] || antigravity_budget_spent; then
       printf '%s\n' "$line" >> "$remaining_file"
+      FLUSH_RESULT=stopped
       continue
     fi
     if ! send_payload "$line"; then
       printf '%s\n' "$line" >> "$remaining_file"
       stop_on_failure=1
+      FLUSH_RESULT=stopped
     fi
   done < "$head_file"
 
@@ -322,6 +378,98 @@ flush_spool() {
   mv -f "$remaining_file" "$SPOOL_FILE" 2>/dev/null
   rm -f "$head_file" 2>/dev/null
   release_lock
+}
+
+# ---------- 분리된 스풀 재전송기(SessionEnd) ----------
+
+# 스풀에서 event_id가 같은 마지막 줄(없으면 빈 출력). 락 없이 읽어도 된다 - 재작성은 mv라 원자적이다.
+spooled_line() {
+  grep -F -- "$1" "$SPOOL_FILE" 2>/dev/null \
+    | jq -c --arg id "$1" 'select(.event_id? == $id)' 2>/dev/null | tail -n 1
+}
+
+# 분리된 재전송기(--flush-spool)의 본체.
+# 1. hook이 락 없이 줄을 붙였으면(stdin으로 payload를 받았으면) 그 줄이 스풀에 있는지 락을 쥔 채
+#    확인하고, 없으면 다시 붙인다(spool_session_end 참고). 동시에 끝나는 세션이 많으면 실제로 덮인다.
+#    락을 잡았을 때는 그런 재작성이 모두 끝났으므로 확인이 정확하다. 다른 hook이 이미 보내서 없는
+#    경우에도 다시 붙인다 - 둘을 구별할 수 없고, 중복 전송은 event_id 멱등이 흡수한다.
+# 2. 스풀을 앞에서부터 순서대로(flush_spool) 비운다. 가져간 줄을 모두 보냈는데 줄이 남았으면(앞쪽
+#    50줄 상한, 그사이 붙은 줄) 이어서 보낸다. 락을 못 잡으면 1초 쉬고 다시 시도한다 - 락을 쥔 쪽이
+#    일반 hook이면 자기가 가져간 줄만 보내므로, 그 뒤에 붙은 SessionEnd 줄은 여기서 보내야 한다.
+#    전송이 실패하면 멈춘다(flush_spool과 같은 이유). FLUSHER_BUDGET_SECONDS가 지나면 새로 시작하지 않는다.
+# 3. 그래도 맡은 줄이 스풀에 남아 있고 서버가 닿는다면(마지막 응답 코드가 000이 아니면: 맨 앞 줄이
+#    거절됐거나, 락을 끝내 못 잡았거나, 예산이 끝났으면) 그 줄을 한 번 바로 보낸다. 예전에 SessionEnd
+#    hook이 재전송 뒤 직접 보내던 것과 같은 결과다 - 늘 거절되는 줄 뒤에 갇히지 않고, 서버는 더 오래된
+#    occurred_at의 상태 이벤트를 무시하므로 순서를 앞질러도 최종 상태는 맞다. 스풀의 그 줄은 지우지
+#    않는다 - 나중 재전송은 event_id 멱등이 흡수한다.
+drain_spool() {
+  local deadline=$((SECONDS + FLUSHER_BUDGET_SECONDS))
+  if [ -n "$FLUSHER_EVENT_ID" ] && [ -n "$INPUT" ]; then
+    until acquire_lock; do
+      [ "$SECONDS" -lt "$deadline" ] || break
+      sleep 1 2>/dev/null
+    done
+    if [ "$LOCK_OWNED" = 1 ]; then
+      if [ -z "$(spooled_line "$FLUSHER_EVENT_ID")" ] && ! spool_append_line "$INPUT"; then
+        # 스풀에 쓸 수 없으면(상태 디렉터리 문제 등) 예전 SessionEnd hook처럼 바로 보낸다.
+        send_payload "$INPUT"
+      fi
+      release_lock
+    fi
+  fi
+  trim_spool
+  while :; do
+    flush_spool
+    case "$FLUSH_RESULT" in
+      sent) [ -s "$SPOOL_FILE" ] || break ;;
+      busy) sleep 1 2>/dev/null ;;
+      *) break ;;
+    esac
+    [ "$SECONDS" -lt "$deadline" ] || break
+  done
+  if [ -n "$FLUSHER_EVENT_ID" ] && [ "${LAST_SEND_CODE:-}" != "000" ]; then
+    local line
+    line="$(spooled_line "$FLUSHER_EVENT_ID")"
+    [ -n "$line" ] && send_payload "$line"
+  fi
+  return 0
+}
+
+# 분리된 재전송기를 띄우고 기다리지 않는다. spawn_spool_flusher <event_id> <되살릴 payload(없으면 빈 값)>
+# 에이전트가 hook을 죽여도(SIGTERM·SIGKILL, 프로세스 그룹 전체 kill) 살아남도록 새 세션(setsid)에서
+# 돌린다. macOS에는 setsid 명령이 없어서 python3(subprocess의 start_new_session)를 쓰고, 안 되면
+# perl(POSIX::setsid)을 쓴다. 둘 다 안 되면 HUP만 무시하는 백그라운드로 띄운다 - 프로세스 그룹 kill에는
+# 함께 죽지만 줄은 이미 스풀에 있어 다음 hook이 보낸다.
+# payload는 재전송기의 stdin으로만 넘긴다(프로세스 목록에 드러나는 인자에는 스크립트 경로와 event_id만
+# 싣는다). stdout·stderr는 /dev/null이다 - 에이전트가 hook의 stdout·stderr 파이프가 닫히기를 기다린다면
+# 재전송기가 그 파이프를 물려받는 순간 hook이 끝나지 않은 것처럼 보인다. 재전송기는 hook의 환경과
+# cwd를 그대로 물려받아 설정 파일을 같은 우선순위로 다시 읽는다.
+spawn_spool_flusher() {
+  local shell="${BASH:-bash}" script="${BASH_SOURCE[0]}"
+  if command -v python3 >/dev/null 2>&1 && printf '%s' "$2" | python3 -c '
+import subprocess, sys
+data = sys.stdin.buffer.read()
+child = subprocess.Popen(sys.argv[1:], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)
+try:
+    child.stdin.write(data)
+    child.stdin.close()
+except OSError:
+    pass
+' "$shell" "$script" --flush-spool "$1" >/dev/null 2>&1; then
+    return 0
+  fi
+  if command -v perl >/dev/null 2>&1 && printf '%s' "$2" | perl -MPOSIX -e '
+my $pid = fork();
+exit(defined $pid ? 0 : 1) if !defined $pid || $pid;
+POSIX::setsid();
+exec { $ARGV[0] } @ARGV;
+POSIX::_exit(1);
+' "$shell" "$script" --flush-spool "$1" >/dev/null 2>&1; then
+    return 0
+  fi
+  ( trap '' HUP; exec "$shell" "$script" --flush-spool "$1" ) <<<"$2" >/dev/null 2>&1 &
+  return 0
 }
 
 # ---------- Antigravity(agy) ----------
@@ -456,6 +604,12 @@ antigravity_admit() {
 # ---------- 본문 ----------
 
 dashboard_hook_enabled || exit 0
+
+# 분리된 스풀 재전송기(아래 SessionEnd 분기가 띄운다): 이벤트를 만들지 않고 스풀만 비운다.
+if [ "$SPOOL_FLUSHER" = 1 ]; then
+  drain_spool
+  exit 0
+fi
 
 PAYLOAD=""
 EVENT_NAME=""
@@ -704,6 +858,21 @@ if [ "$SKIP_SEND" -eq 0 ] && [ -n "$PAYLOAD" ] && [ "${MY_DASHBOARD_INCLUDE_CONT
     ENRICHED_PAYLOAD="$(printf '%s' "$PAYLOAD" | jq -c --argjson context "$HERDR_CONTEXT" '. + $context' 2>/dev/null)"
     [ -n "$ENRICHED_PAYLOAD" ] && PAYLOAD="$ENRICHED_PAYLOAD"
   fi
+fi
+
+# SessionEnd는 스풀에 먼저 적고 전송을 분리된 재전송기에 넘긴 뒤 바로 끝낸다. 세션 끝은 에이전트
+# 종료와 겹치고, 에이전트는 그때 hook에 짧은 시간만 준다 - Claude Code는 시간 안에 끝나지 않은
+# SessionEnd hook을 취소한다(CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS, "Hook cancelled"). 예전처럼
+# 재전송(최대 50줄)과 이번 전송을 기다리다 죽으면 이 이벤트는 스풀에도 남지 않아 세션이 done에
+# 머물렀다(스풀은 전송이 실패한 뒤에야 썼다). 스풀 FIFO 뒤에 서므로 순서도 지켜진다. 락은 기다리지
+# 않는다(spool_session_end) - 락 대기와 trim은 재전송기가 맡고, 락 없이 붙인 줄이 재작성에 덮였으면
+# 재전송기가 되살린다(drain_spool). source와 상관없이 SessionEnd는 모두 이 경로다(agy에는
+# SessionEnd가 없다). 스풀로 간 상태 이벤트이므로 하트비트 스로틀은 리셋하지 않는다.
+# 정본: 계약 hook_contract.session_end_delivery.
+if [ -n "$PAYLOAD" ] && [ "$EVENT_NAME" = "SessionEnd" ]; then
+  spool_session_end "$PAYLOAD"
+  spawn_spool_flusher "$EVENT_ID" "$SESSION_END_REPAIR_PAYLOAD"
+  exit 0
 fi
 
 # 먼저 밀린 스풀을 순서대로 흘려보내고(정합성), 그 다음에 이번 이벤트를 보낸다.

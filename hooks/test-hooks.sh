@@ -1687,6 +1687,17 @@ wait_for_spool_lock() {
   [ -d "$1/spool.lock" ]
 }
 
+# SessionEnd는 hook이 스풀에 적고 분리된 재전송기가 보낸다(계약 hook_contract.session_end_delivery).
+# hook이 돌아온 뒤 스풀이 비고 락이 풀릴 때까지(최대 10초) 기다린다. 스풀이 비었으면 0.
+wait_for_spool_drain() {
+  local tries=0
+  while { [ -s "$1/spool.ndjson" ] || [ -d "$1/spool.lock" ]; } && [ "$tries" -lt 200 ]; do
+    sleep 0.05
+    tries=$((tries + 1))
+  done
+  [ ! -s "$1/spool.ndjson" ]
+}
+
 # ---------- Check 34: 다른 hook이 재전송하는 동안(락 점유) agy Stop은 바로 전달된다 ----------
 # 락을 못 잡은 hook은 재전송을 해 보지 못했으니 서버가 닿는지 모른다. 이때 이번 이벤트를 스풀에 붙이면
 # 락을 쥔 hook의 재작성과 겹칠 수 있으므로, agy 이벤트는 바로 보낸다.
@@ -1942,6 +1953,9 @@ check38_opencode_lifecycle() {
   run_hook_src opencode "$(oc_input "$s" Stop '"opencode":{"type":"session.execution.failed","error_type":"provider.auth"}')" "$SERVER_URL" "$state_dir" >/dev/null
   st_stop="$(d1_scalar "SELECT state FROM dashboard_sessions WHERE key='opencode:$s'" state)"
   run_hook_src opencode "$(oc_input "$s" SessionEnd '"opencode":{"type":"session.deleted"}')" "$SERVER_URL" "$state_dir" >/dev/null
+  if ! wait_for_spool_drain "$state_dir"; then
+    ok=1; details="${details} SessionEnd가 스풀에서 전달되지 않았다;"
+  fi
   st_end="$(d1_scalar "SELECT state FROM dashboard_sessions WHERE key='opencode:$s'" state)"
 
   local rows expected
@@ -2050,6 +2064,9 @@ for (const e of events) for (const dir of [own, other]) for (const p of translat
     [ -z "$line" ] && continue
     run_hook_src opencode "$line" "$SERVER_URL" "$state_dir" >/dev/null
   done <<<"$payloads"
+  if ! wait_for_spool_drain "$state_dir"; then
+    ok=1; details="${details} SessionEnd가 스풀에서 전달되지 않았다;"
+  fi
 
   local rows expected
   rows="$(d1_rows "SELECT session_key, event, json_extract(raw, '\$.project') AS project, message FROM dashboard_events WHERE session_key LIKE 'opencode:oc-%' AND session_key NOT IN ('opencode:oc-life', 'opencode:oc-hb', 'opencode:oc-nocwd') ORDER BY id")"
@@ -2071,6 +2088,55 @@ opencode:oc-root|SessionEnd|/tmp/oc-proj|null"
 
   if [ "$ok" -eq 0 ]; then
     record "$check_name" 0 "루트 5건·다른 location 2건 도착, 자식 세션 행 0건, 중복 전송 없음"
+  else
+    record "$check_name" 1 "$details"
+  fi
+}
+
+# ---------- Check 41: SessionEnd는 스풀에 먼저 적고 분리된 재전송기가 보낸다 ----------
+# 에이전트는 종료하면서 SessionEnd hook에 짧은 시간만 주고 hook을 죽인다. hook은 네트워크를 기다리지
+# 않고 끝나야 하고, hook 명령의 프로세스 그룹이 통째로 죽어도 재전송기가 서버까지 전달해 ended가 된다.
+
+check41_session_end_detached_delivery() {
+  local ok=0
+  local details=""
+  local state_dir="$WORK_DIR/state-session-end"
+  local s="session-end-detach"
+  local check_name="41. SessionEnd: hook은 바로 끝나고 분리된 재전송기가 프로세스 그룹 kill 뒤에도 ended까지 전달"
+  run_hook "{\"session_id\":\"$s\",\"cwd\":\"/tmp/demo\",\"hook_event_name\":\"Stop\"}" "$SERVER_URL" "$state_dir" >/dev/null
+  # hook 명령을 새 프로세스 그룹에서 돌리고, hook이 돌아오면(그룹은 sleep으로 살아 있다) 그 그룹
+  # 전체를 SIGKILL로 죽인다. 출력은 hook이 돌아오기까지 걸린 초다.
+  local elapsed
+  elapsed="$(printf '{"session_id":"%s","cwd":"/tmp/demo","hook_event_name":"SessionEnd","reason":"prompt_input_exit"}' "$s" \
+    | env -i PATH="$PATH" HOME="$HOME" MY_DASHBOARD_URL="$SERVER_URL" MY_DASHBOARD_TOKEN="$TOKEN" \
+      MY_DASHBOARD_STATE_DIR="$state_dir" MY_DASHBOARD_ENV="$NO_ENV_FILE" \
+      python3 -c '
+import os, signal, subprocess, sys, time
+started = time.monotonic()
+agent = subprocess.Popen(["sh", "-c", "\"$0\" \"$1\" claude-code >/dev/null 2>&1; echo returned; exec sleep 30",
+                          sys.argv[1], sys.argv[2]], stdout=subprocess.PIPE, start_new_session=True)
+agent.stdout.readline()
+elapsed = time.monotonic() - started
+os.killpg(agent.pid, signal.SIGKILL)
+agent.wait()
+print(f"{elapsed:.2f}")
+' "$BASH_BIN" "$HOOK" 2>/dev/null)"
+  case "$elapsed" in
+    0.*) ;;
+    *) ok=1; details="${details} SessionEnd hook이 1초 안에 끝나지 않았다(경과 '$elapsed');" ;;
+  esac
+  if ! wait_for_spool_drain "$state_dir"; then
+    ok=1; details="${details} 재전송기가 스풀을 비우지 못했다;"
+  fi
+  local events st
+  events="$(d1_events "claude-code:$s")"
+  st="$(d1_scalar "SELECT state FROM dashboard_sessions WHERE key='claude-code:$s'" state)"
+  if [ "$events" != "Stop,SessionEnd" ] || [ "$st" != "ended" ]; then
+    ok=1; details="${details} 도착 이벤트='$events'(기대 Stop,SessionEnd)·상태='$st'(기대 ended);"
+  fi
+
+  if [ "$ok" -eq 0 ]; then
+    record "$check_name" 0 "SessionEnd hook ${elapsed}초에 끝남, 그룹 kill 뒤 Stop→SessionEnd 도착, 상태 ended"
   else
     record "$check_name" 1 "$details"
   fi
@@ -2124,6 +2190,7 @@ check37_flush_skips_exactly_what_it_took
 check38_opencode_lifecycle
 check39_opencode_heartbeat_throttle
 check40_opencode_plugin_translation
+check41_session_end_detached_delivery
 
 log ""
 log "===== 결과 요약 ====="
