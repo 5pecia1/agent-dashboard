@@ -1169,6 +1169,89 @@ def check_opencode_plugin_translation(contract: dict):
 
 
 # ---------------------------------------------------------------------------
+# SessionEnd 전달: 정본 hook_contract.session_end_delivery가 agent-event-hook.sh와 같은가.
+#
+# 에이전트는 종료하면서 SessionEnd hook을 짧은 시간 뒤에 죽인다. hook이 스풀에 먼저 적지 않거나 재전송기를
+# 새 세션으로 떼어 놓지 않으면 SessionEnd가 사라져 세션이 ended로 가지 않는다. 이름만 남고 순서·분리가
+# 조용히 바뀌지 않도록 실제 호출 자리까지 본다.
+# ---------------------------------------------------------------------------
+
+
+def _session_end_fail(what: str) -> CheckFailure:
+    return CheckFailure(
+        f"agent-event-hook.sh가 정본 hook_contract.session_end_delivery와 어긋난다 — {what}"
+    )
+
+
+def check_session_end_delivery(contract: dict):
+    delivery = contract.get("hook_contract", {}).get("session_end_delivery")
+    if delivery is None:
+        return (
+            "소비 계약에 hook_contract.session_end_delivery가 없다(구버전 pin) — "
+            "SessionEnd 전달 검사는 계약이 갱신되면 자동으로 활성화된다.",
+            True,
+        )
+    if delivery.get("events") != ["SessionEnd"]:
+        raise CheckFailure(f"정본 session_end_delivery.events가 [\"SessionEnd\"]가 아니다: {delivery.get('events')!r}")
+    if not AGENT_EVENT_HOOK_PATH.exists():
+        raise CheckFailure(f"{AGENT_EVENT_HOOK_PATH} 가 없다.")
+    hook_src = AGENT_EVENT_HOOK_PATH.read_text(encoding="utf-8")
+    norm = _normalize_ws(hook_src)
+
+    def hook_int(name: str) -> int:
+        found = re.search(rf"^{name}=(\d+)$", hook_src, re.MULTILINE)
+        if not found:
+            raise _session_end_fail(f"{name}=<정수> 선언을 찾지 못했다.")
+        return int(found.group(1))
+
+    def function_body(name: str) -> str:
+        found = re.search(rf"^{name}\(\) \{{\n(.*?)^\}}", hook_src, re.MULTILINE | re.DOTALL)
+        return _normalize_ws(found.group(1)) if found else ""
+
+    budget = hook_int("FLUSHER_BUDGET_SECONDS")
+    if budget != delivery.get("flusher_budget_seconds"):
+        raise _session_end_fail(
+            f"FLUSHER_BUDGET_SECONDS가 {budget}초다(정본 flusher_budget_seconds: {delivery.get('flusher_budget_seconds')}초)."
+        )
+    if budget >= hook_int("LOCK_STALE_SECONDS"):
+        raise _session_end_fail("재전송기 예산이 stale 락 판정(LOCK_STALE_SECONDS)보다 짧지 않다.")
+
+    branch = ('if [ -n "$PAYLOAD" ] && [ "$EVENT_NAME" = "SessionEnd" ]; then '
+              'spool_session_end "$PAYLOAD" spawn_spool_flusher "$EVENT_ID" "$SESSION_END_REPAIR_PAYLOAD" exit 0 fi')
+    replay = 'if [ "$SOURCE" != "antigravity" ] || [ "$SKIP_SEND" -eq 0 ]; then flush_spool fi'
+    if branch not in norm or replay not in norm or norm.index(branch) > norm.index(replay):
+        raise _session_end_fail(
+            "본문에서 재전송·전송보다 먼저 'SessionEnd면 스풀에 붙이고 재전송기를 띄운 뒤 exit 0' 분기를 찾지 못했다."
+        )
+    call_sites = {
+        "락이 비어 있을 때만 기다리지 않고 잡아 그 안에서 붙이고, 그때는 되살릴 payload를 넘기지 않는다":
+            ("spool_session_end",
+             'if mkdir "$LOCK_DIR" 2>/dev/null; then LOCK_OWNED=1 '
+             'printf \'%s\\n\' "$line" >> "$SPOOL_FILE" 2>/dev/null && SESSION_END_REPAIR_PAYLOAD=""'),
+        "재전송기를 python3 start_new_session(setsid)으로 띄운다": ("spawn_spool_flusher", "start_new_session=True"),
+        "재전송기의 stdout을 버린다": ("spawn_spool_flusher", "stdout=subprocess.DEVNULL"),
+        "재전송기의 stderr를 버린다": ("spawn_spool_flusher", "stderr=subprocess.DEVNULL"),
+        "python3가 없으면 perl POSIX::setsid로 띄운다": ("spawn_spool_flusher", "POSIX::setsid();"),
+        "payload는 stdin으로 넘기고 인자에는 event_id만 싣는다":
+            ("spawn_spool_flusher", '\' "$shell" "$script" --flush-spool "$1" >/dev/null 2>&1; then'),
+        "락을 쥔 채 맡은 줄이 없으면 다시 붙인다":
+            ("drain_spool", 'if [ -z "$(spooled_line "$FLUSHER_EVENT_ID")" ] && ! spool_append_line "$INPUT"; then'),
+        "서버가 닿으면 남은 맡은 줄을 한 번 바로 보낸다":
+            ("drain_spool", 'if [ -n "$FLUSHER_EVENT_ID" ] && [ "${LAST_SEND_CODE:-}" != "000" ]; then'),
+    }
+    for label, (function, needle) in call_sites.items():
+        if needle not in function_body(function):
+            raise _session_end_fail(f"{function}에서 '{label}' 자리를 찾지 못했다.")
+    if 'if [ "$SPOOL_FLUSHER" = 1 ]; then drain_spool exit 0 fi' not in norm:
+        raise _session_end_fail("--flush-spool로 실행되면 drain_spool만 하고 끝나는 분기를 찾지 못했다.")
+
+    return (
+        "session_end_delivery(SessionEnd는 스풀에 먼저 붙이고 새 세션의 재전송기에 넘긴 뒤 바로 exit 0, "
+        f"재전송기의 되살리기·순서 재전송·바로 보내기, 예산 {budget}초)가 agent-event-hook.sh와 일치한다."
+    )
+
+
+# ---------------------------------------------------------------------------
 # Check 8(선택): 정본 client_actions.UserAck(from_states/to_state)가 코드 사본
 # client-actions.ts::USER_ACK_FROM_STATES/USER_ACK_TO_STATE와 같은가. Check 7이
 # heartbeat.ts를 검증하는 것과 같은 이유·같은 모양이다 — event_state_map이 아닌
@@ -1725,6 +1808,7 @@ def main(argv=None) -> int:
         ("Devin input correlation", lambda: check_devin_input_translation(contract)),
         ("Antigravity hook translation", lambda: check_antigravity_hook_translation(contract)),
         ("OpenCode plugin translation", lambda: check_opencode_plugin_translation(contract)),
+        ("SessionEnd delivery", lambda: check_session_end_delivery(contract)),
     ]
     if args.package_root:
         checks.append(("installed package assets", lambda: check_package_assets(args.package_root)))

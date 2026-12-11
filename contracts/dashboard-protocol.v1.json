@@ -3,7 +3,7 @@
   "$note": "대시보드 프로토콜의 정본(single source of truth)이다. 서버·hook·PWA·앱은 모두 이 파일의 어휘를 따른다. 순수 JSON이라 주석 문법이 없으므로, 모든 노드의 뜻은 형제 키 description 또는 $note에 적는다. 값이 있는 키는 규범(normative)이고 description/$note/example은 설명(informative)이다.",
   "title": "Agent Dashboard protocol",
   "protocol_version": 1,
-  "revision": "2026-11-27",
+  "revision": "2026-12-11",
   "copies": {
     "$note": "The root contracts file is the editing source. Build copies are checked by SHA256.",
     "package": "server/contracts/dashboard-protocol.v1.json"
@@ -862,6 +862,7 @@
     "rules": [
       "네트워크 호출은 --max-time 2로 제한하고, 무슨 일이 있어도 exit 0으로 끝낸다.",
       "전송이 실패하면 페이로드를 ~/.local/state/my-dashboard/spool.ndjson에 한 줄씩 append한다.",
+      "SessionEnd는 예외다 — 전송을 기다리지 않고 스풀에 먼저 append한 뒤 분리된 재전송기에 전송을 넘기고 바로 끝낸다(session_end_delivery).",
       "스풀은 500행 FIFO다. 넘으면 오래된 줄을 버린다.",
       "다음 성공 전송 때 스풀을 순서대로 재전송한다. event_id 멱등이 중복을 흡수한다.",
       "rev(hook_rev)는 서버가 발급한다 — 그래서 hook은 자신이 내려받은 시점의 서버 rev보다 더 새로운(앞선) 값을 절대 가질 수 없다. 훅이 보고하는 hook_rev는 항상 '과거 어느 시점에 서버가 서빙하던 rev' 중 하나이거나(구버전) 서버의 현재 rev와 같다(최신) — 서버보다 앞선 rev는 존재할 수 없다.",
@@ -871,6 +872,18 @@
       "path": "~/.local/state/my-dashboard/spool.ndjson",
       "max_lines": 500,
       "policy": "FIFO"
+    },
+    "session_end_delivery": {
+      "$note": "에이전트는 종료할 때 SessionEnd hook에 짧은 시간만 주고, 넘기면 hook을 죽인다(Claude Code: CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS를 넘긴 SessionEnd hook을 'Hook cancelled'로 취소한다). 예전 hook은 스풀 재전송(최대 50줄)과 이번 전송을 기다린 뒤 실패해야 스풀에 적었으므로, 그 사이에 죽으면 SessionEnd가 스풀에도 남지 않아 세션이 ended로 가지 않고 done에 머물렀다. 세션 끝은 늘 에이전트 종료와 겹치므로 source를 가리지 않는다(antigravity에는 SessionEnd가 없다). events·flusher_budget_seconds는 규범이고 contract_check가 agent-event-hook.sh와 대조한다.",
+      "events": ["SessionEnd"],
+      "flusher_budget_seconds": 20,
+      "rules": [
+        "hook은 수집 설정을 적용한 payload를 스풀 끝에 한 줄로 append한 뒤 분리된 재전송기를 띄우고, 네트워크를 기다리지 않고 exit 0으로 끝난다. 스풀 락이 비어 있으면 기다리지 않고 한 번 잡아 그 안에서 append하고, 잡혀 있으면 다른 append와 같이 락 없이 append한다. trim은 하지 않는다(재전송기가 한다). 순서는 스풀 FIFO가 지킨다. 스풀로 간 상태 이벤트이므로 하트비트 스로틀(throttle_reset)은 리셋하지 않는다.",
+        "재전송기는 새 세션(setsid)에서 돌고 stdout·stderr는 /dev/null이다 — 에이전트가 hook의 프로세스 그룹을 통째로 죽이거나 hook의 파이프가 닫히기를 기다려도 영향을 주고받지 않는다. setsid를 쓸 수 없으면(python3·perl 모두 없음) HUP을 무시하는 백그라운드로 띄우며, 이때는 그룹 kill에 함께 죽지만 줄은 이미 스풀에 있어 다음 hook이 보낸다. 되살릴 payload는 stdin으로만 넘기고 프로세스 인자에는 event_id만 싣는다.",
+        "hook이 락 없이 append했으면 재전송기는 먼저 스풀 락을 쥔 채 맡은 줄(event_id)이 스풀에 있는지 보고, 없으면 다시 append한다 — 락 없는 append는 다른 hook의 스풀 재작성(꼬리를 읽은 뒤 mv하기 전)에 덮여 사라질 수 있다. 다른 hook이 이미 전달해 없어진 줄과 구별할 수 없으므로 그 SessionEnd는 두 번 갈 수 있고, event_id 멱등이 흡수한다.",
+        "그다음 스풀을 앞에서부터 순서대로 재전송한다. 가져간 줄을 모두 보냈는데 줄이 남으면 이어서 보내고, 락을 못 잡으면 다시 시도하며, 전송이 실패하면 멈춘다. flusher_budget_seconds가 지나면 새 재전송을 시작하지 않는다. 이 값은 stale 락 판정(30초)보다 짧아서, 재전송기가 시작할 때 막 잡힌 남의 락을 stale로 지우지 않는다.",
+        "끝났는데도 맡은 줄이 스풀에 남아 있고 마지막 응답 코드가 000(연결 실패·시간 초과)이 아니면 그 줄을 한 번 바로 보낸다 — 늘 거절되는 줄 뒤에 갇히지 않게 하는 것으로, 예전 hook이 재전송 뒤 이번 이벤트를 직접 보내던 것과 같은 결과다. 서버는 더 오래된 occurred_at의 상태 이벤트를 무시하므로 최종 상태는 맞다. 스풀의 그 줄은 남기고 나중 재전송은 event_id 멱등이 흡수한다."
+      ]
     },
     "timeout_seconds": 2
   },
