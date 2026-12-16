@@ -77,7 +77,7 @@ curl -fsSL https://raw.githubusercontent.com/5pecia1/agent-dashboard/main/instal
 
 ## 사용량 연동
 
-웹 앱과 macOS 앱에는 TeamClaude와 Devin 사용량 패널이 포함되어 있습니다. macOS 앱은 이 컴퓨터의 Grok 로그인으로 Grok 사용량을 표시할 수 있고, 이 Mac의 Grok Bot 앱으로 Grok Bot 주간 사용량도 표시할 수 있습니다. 설정에서 자신의 엔드포인트와 키를 입력하세요. 설정하지 않은 연동은 요청을 보내지 않습니다. 브라우저의 HTTPS·CORS 요구 사항, macOS의 Grok 스위치, 인증 정보의 로컬 저장 방식은 [사용량 연동 설정 안내](docs/integrations.md)를 참고하세요.
+웹 앱과 macOS 앱에는 TeamClaude와 Devin 사용량 패널이 있습니다. macOS 앱에서는 Ollama Cloud 크레딧 잔액과 리셋 시각, 이 Mac에 로그인한 Grok 사용량과 Grok Bot 주간 사용량도 확인할 수 있습니다. 각 서비스는 설정에서 연결합니다. 계정 연결, 브라우저의 HTTPS·CORS 요구 사항, 자격증명 보관 방식은 [사용량 연동 설정 안내](docs/integrations.md)를 참고하세요.
 
 ## 개발과 업그레이드
 

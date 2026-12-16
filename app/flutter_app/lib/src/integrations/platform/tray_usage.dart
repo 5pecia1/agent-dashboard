@@ -5,6 +5,7 @@ import 'package:my_dashboard/src/integrations/data/grok_usage_models.dart';
 import 'package:my_dashboard/src/integrations/state/devin_usage_provider.dart';
 import 'package:my_dashboard/src/integrations/state/grok_usage_provider.dart';
 import 'package:my_dashboard/src/integrations/state/agy_usage_provider.dart';
+import 'package:my_dashboard/src/integrations/state/ollama_usage_provider.dart';
 import 'package:my_dashboard/src/integrations/state/teamclaude_provider.dart';
 
 const String _summarySeparator = ' · ';
@@ -17,11 +18,13 @@ List<String> buildTrayUsageLabels(
   DevinUsageState devin = const DevinUsageState(),
   GrokUsageState grok = const GrokUsageState(),
   AgyUsageState agy = const AgyUsageState(),
+  OllamaUsageState ollama = const OllamaUsageState(),
 }) {
   if (teamClaude.connection == null &&
       devin.connection == null &&
       !grok.enabled &&
-      !agy.enabled) {
+      !agy.enabled &&
+      ollama.connection == null) {
     return [];
   }
   return [
@@ -30,6 +33,7 @@ List<String> buildTrayUsageLabels(
     if (devin.connection != null) ..._devinLabels(ref, devin),
     if (grok.enabled) ..._grokLabels(ref, grok),
     if (agy.enabled) ..._agyLabels(ref, agy),
+    if (ollama.connection != null) ..._ollamaLabels(ref, ollama),
   ];
 }
 
@@ -222,6 +226,99 @@ List<String> _agyLabels(WidgetRef ref, AgyUsageState state) {
       hasCachedValue: reading != null,
     ),
   ];
+}
+
+List<String> _ollamaLabels(WidgetRef ref, OllamaUsageState state) {
+  final source = tRead(ref, 'ollama.title');
+  final balance = state.balance;
+  if (balance?.session != null || balance?.weekly != null) {
+    return [
+      if (balance?.session != null)
+        _legacyOllamaLabel(
+          ref,
+          source,
+          tRead(ref, 'ollama.session'),
+          balance!.session!.remainingPercent,
+          balance.session!.resetsAt,
+        ),
+      if (balance?.weekly != null)
+        _legacyOllamaLabel(
+          ref,
+          source,
+          tRead(ref, 'ollama.weekly'),
+          balance!.weekly!.remainingPercent,
+          balance.weekly!.resetsAt,
+        ),
+      ..._statusLabels(
+        ref,
+        source: source,
+        errorKey: state.errorKey,
+        hasCachedValue: true,
+      ),
+    ];
+  }
+  final metrics = <String>[];
+  if (balance?.includedBalanceUsd != null) {
+    metrics.add(
+      '${tRead(ref, 'ollama.included')} '
+      '${_usdLabel(balance!.includedBalanceUsd!)} '
+      '(${_ollamaResetCountdown(ref, balance.periodUntil)})',
+    );
+  }
+  if (balance != null && balance.purchasedBalanceUsd > 0) {
+    metrics.add(
+      '${tRead(ref, 'ollama.purchased')} '
+      '${_usdLabel(balance.purchasedBalanceUsd)}',
+    );
+  }
+  return [
+    if (metrics.isEmpty)
+      _emptyLabel(ref, source, state.loading)
+    else
+      [source, ...metrics].join(_summarySeparator),
+    ..._statusLabels(
+      ref,
+      source: source,
+      errorKey: state.errorKey,
+      hasCachedValue: balance != null,
+    ),
+  ];
+}
+
+String _usdLabel(double value) => '\$${value.toStringAsFixed(2)}';
+
+String _legacyOllamaLabel(
+  WidgetRef ref,
+  String source,
+  String label,
+  double remainingPercent,
+  DateTime resetsAt,
+) => [
+  source,
+  '$label ${remainingPercent.round()}%',
+  _ollamaResetCountdown(ref, resetsAt),
+].join(_summarySeparator);
+
+String _ollamaResetCountdown(WidgetRef ref, DateTime? resetAt) {
+  if (resetAt == null) return tRead(ref, 'ollama.reset_unknown');
+  final remaining = resetAt.toLocal().difference(DateTime.now());
+  if (remaining <= Duration.zero) return tRead(ref, 'ollama.reset_due');
+  if (remaining.inDays > 0) {
+    return tRead(ref, 'ollama.reset_days', {
+      'days': '${remaining.inDays}',
+      'hours': '${remaining.inHours % Duration.hoursPerDay}',
+    });
+  }
+  if (remaining.inHours > 0) {
+    return tRead(ref, 'ollama.reset_hours', {
+      'hours': '${remaining.inHours}',
+      'minutes': '${remaining.inMinutes % Duration.minutesPerHour}',
+    });
+  }
+  return tRead(ref, 'ollama.reset_minutes', {
+    'minutes':
+        '${(remaining.inMilliseconds / Duration.millisecondsPerMinute).ceil()}',
+  });
 }
 
 List<String> _statusLabels(

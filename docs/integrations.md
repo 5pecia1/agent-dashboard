@@ -11,6 +11,12 @@ Grok usage is available in the macOS app. Sign in with Grok CLI on that Mac, the
 
 Grok Bot weekly usage is a separate switch in that same section. Sign in with Grok Bot on that Mac before enabling it. The macOS app reads that login and requests the usage figure itself. It does not store the login token. The web app does not call that endpoint. The endpoint is the one the Grok Bot app uses and is not a public API, so an app update can require an integration update.
 
+## Ollama Cloud on macOS
+
+Create an API key from your Ollama account, then add it in **Settings → Ollama Cloud**. The app stores the key in your Mac's Keychain and reads the [Ollama Balance API](https://docs.ollama.com/api/balance) directly. Use the same settings section to replace the key or disconnect.
+
+The home card shows your remaining included credits, monthly allowance, purchased balance, and the next included-credit reset. On legacy plans it shows the remaining percentage and reset for each session and weekly limit. The macOS menu bar shows a summary. For subscription billing and individual purchased-credit expiration dates, open your [Ollama account settings](https://ollama.com/settings).
+
 ## Account period dates
 
 When the existing usage response supplies a valid plan boundary, the home screen shows **Plan period ends** for Devin. This date is separate from usage resets and is displayed in your device's local time. Missing dates, invalid calendar dates, and timestamps without a timezone are hidden. A failed refresh keeps the last successful date with the panel's stale-reading indicator; disconnecting clears it.

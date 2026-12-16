@@ -10,6 +10,8 @@ import 'package:my_dashboard/src/integrations/data/grok_usage_models.dart';
 import 'package:my_dashboard/src/integrations/state/devin_usage_provider.dart';
 import 'package:my_dashboard/src/integrations/state/grok_usage_provider.dart';
 import 'package:my_dashboard/src/integrations/state/teamclaude_provider.dart';
+import 'package:my_dashboard/src/integrations/data/ollama_usage_models.dart';
+import 'package:my_dashboard/src/integrations/state/ollama_usage_provider.dart';
 
 import '../unit_tests/devin_usage_test.dart' show userStatusExhaustedFixture;
 
@@ -43,6 +45,16 @@ const _labels = {
   'grok.title': 'Grok',
   'grok.weekly': 'Weekly',
   'grok.bot_metric': 'Grok Bot',
+  'ollama.title': 'Ollama Cloud',
+  'ollama.included': 'Included credits',
+  'ollama.purchased': 'Purchased credits',
+  'ollama.session': 'Session',
+  'ollama.weekly': 'Weekly',
+  'ollama.reset_unknown': 'Reset unknown',
+  'ollama.reset_due': 'Reset time passed',
+  'ollama.reset_days': '{days}d {hours}h to reset',
+  'ollama.reset_hours': '{hours}h {minutes}m to reset',
+  'ollama.reset_minutes': '{minutes}m to reset',
 };
 
 Future<List<String>> _render(
@@ -50,6 +62,7 @@ Future<List<String>> _render(
   TeamClaudeState teamClaude = const TeamClaudeState(),
   DevinUsageState devin = const DevinUsageState(),
   GrokUsageState grok = const GrokUsageState(),
+  OllamaUsageState ollama = const OllamaUsageState(),
 }) async {
   late List<String> result;
   await tester.pumpWidget(
@@ -77,6 +90,7 @@ Future<List<String>> _render(
             teamClaude: teamClaude,
             devin: devin,
             grok: grok,
+            ollama: ollama,
           );
           return const SizedBox.shrink();
         },
@@ -123,6 +137,62 @@ void main() {
       ),
     );
     expect(labels, ['Usage', 'Grok SuperGrok · Weekly 75%']);
+  });
+
+  testWidgets('Ollama 크레딧 잔액을 한 줄로 표시한다', (tester) async {
+    final labels = await _render(
+      tester,
+      ollama: OllamaUsageState(
+        connection: OllamaConnection.parse('private-key'),
+        balance: OllamaBalance.fromJson({
+          'included': {
+            'balance_usd': 72.5,
+            'allowance_usd': 100,
+            'period': {
+              'from': '2026-09-15T09:30:00Z',
+              'until': '2099-10-15T09:30:00Z',
+            },
+          },
+          'purchased': {'balance_usd': 0},
+        }),
+      ),
+    );
+    expect(labels, hasLength(2));
+    expect(
+      labels.singleWhere((label) => label != 'Usage'),
+      contains('\$72.50'),
+    );
+    expect(
+      labels.singleWhere((label) => label != 'Usage'),
+      contains('to reset'),
+    );
+  });
+
+  testWidgets('Ollama legacy 리셋은 세션과 주간을 나눠 표시한다', (tester) async {
+    final labels = await _render(
+      tester,
+      ollama: OllamaUsageState(
+        connection: OllamaConnection.parse('private-key'),
+        balance: OllamaBalance.fromJson({
+          'included': {
+            'session': {
+              'remaining_percent': 75,
+              'resets_at': '2099-10-01T07:00:00Z',
+            },
+            'weekly': {
+              'remaining_percent': 40,
+              'resets_at': '2099-10-05T00:00:00Z',
+            },
+          },
+          'purchased': {'balance_usd': 25},
+        }),
+      ),
+    );
+    expect(labels, hasLength(3));
+    expect(labels[1], contains('Session 75%'));
+    expect(labels[2], contains('Weekly 40%'));
+    expect(labels[1], contains('to reset'));
+    expect(labels[2], contains('to reset'));
   });
 
   testWidgets('Grok Bot 사용률은 같은 줄에 붙고 실패는 따로 남긴다', (tester) async {
