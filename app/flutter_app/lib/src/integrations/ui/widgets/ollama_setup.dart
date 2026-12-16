@@ -1,13 +1,8 @@
-import 'package:flutter/foundation.dart'
-    show TargetPlatform, defaultTargetPlatform, kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:my_dashboard/src/i18n/t.dart';
 import 'package:my_dashboard/src/integrations/platform/ollama_api_key.dart';
 import 'package:my_dashboard/src/integrations/state/ollama_usage_provider.dart';
-
-bool ollamaUsageHostSupported() =>
-    !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
 
 class OllamaSetup extends ConsumerStatefulWidget {
   const OllamaSetup({super.key});
@@ -56,7 +51,7 @@ class _OllamaSetupState extends ConsumerState<OllamaSetup> {
 
   @override
   Widget build(BuildContext context) {
-    final supported = ollamaUsageHostSupported();
+    final supported = ref.watch(ollamaUsageSupportedProvider);
     final ollamaState = ref.watch(ollamaUsageControllerProvider);
     final connected = ollamaState.connection != null;
     return ExpansionTile(

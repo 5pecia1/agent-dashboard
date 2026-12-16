@@ -108,7 +108,6 @@ class OllamaUsageController extends Notifier<OllamaUsageState> {
   }
 
   void _configure(OllamaConnection? connection) {
-    if (!ref.read(ollamaUsageSupportedProvider)) return;
     _generation++;
     _retryUntil = null;
     _timer?.cancel();
