@@ -77,7 +77,7 @@ Use `--dry-run` to see the selected release and destination without installing. 
 
 ## Usage integrations
 
-TeamClaude and Devin usage panels are included in the web and macOS apps. The macOS app can also show Grok usage from the local Grok login, and Grok Bot weekly usage from the Grok Bot app on that Mac. Configure your own endpoint and key in Settings; an unconfigured integration makes no requests. [Usage integration setup](docs/integrations.md) explains browser HTTPS/CORS requirements, the macOS Grok switch, and local credential storage.
+TeamClaude and Devin usage panels are included in the web and macOS apps. On macOS, you can also check Ollama Cloud credit balances and reset times, Grok usage from the local Grok login, and Grok Bot weekly usage from the Grok Bot app. Set up each service in Settings. [Usage integration setup](docs/integrations.md) explains account setup, browser HTTPS/CORS requirements, and credential storage.
 
 ## Development and upgrades
 
