@@ -62,17 +62,20 @@ void main() {
   });
 
   testWidgets('Ollama 설정은 지원 플랫폼 상태를 따른다', (tester) async {
-    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
-    addTearDown(() => debugDefaultTargetPlatformOverride = null);
-    await _pumpSetup(tester);
-    expect(find.text('ollama.macos_only'), findsOneWidget);
+    try {
+      debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+      await _pumpSetup(tester);
+      expect(find.text('ollama.macos_only'), findsOneWidget);
 
-    await tester.pumpWidget(const SizedBox.shrink());
-    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
-    await _pumpSetup(tester);
-    await tester.tap(find.text('ollama.title'));
-    await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('ollama-key')), findsOneWidget);
+      await tester.pumpWidget(const SizedBox.shrink());
+      debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+      await _pumpSetup(tester);
+      await tester.tap(find.text('ollama.title'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('ollama-key')), findsOneWidget);
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+    }
   });
 }
 
