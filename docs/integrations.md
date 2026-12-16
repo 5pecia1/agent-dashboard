@@ -13,18 +13,18 @@ Grok Bot weekly usage is a separate switch in that same section. Sign in with Gr
 
 ## Ollama Cloud on macOS
 
-Create an API key from your Ollama account, then add it in **Settings → Ollama Cloud**. The app stores the key in your Mac's Keychain and reads the [Ollama Balance API](https://docs.ollama.com/api/balance) directly. Use the same settings section to replace the key or disconnect.
+Create an API key in [your Ollama account settings](https://ollama.com/settings), then add it in **Settings → Ollama Cloud**. The app stores the key in your Mac's Keychain and reads the [Ollama Balance API](https://docs.ollama.com/api/balance) directly. Use the same section to replace the key or disconnect.
 
-The home card shows your remaining included credits, monthly allowance, purchased balance, and the next included-credit reset. On legacy plans it shows the remaining percentage and reset for each session and weekly limit. The macOS menu bar shows a summary. For subscription billing and individual purchased-credit expiration dates, open your [Ollama account settings](https://ollama.com/settings).
+The home card shows included balance, its monthly allowance and period start, purchased balance, and the next included-credit reset in local time. Legacy plans show session and weekly remaining percentages and resets. The macOS menu bar shows balance and reset countdowns. Use your account settings for subscription billing and purchased-credit expiration dates.
 
 ## Account period dates
 
 When the existing usage response supplies a valid plan boundary, the home screen shows **Plan period ends** for Devin. This date is separate from usage resets and is displayed in your device's local time. Missing dates, invalid calendar dates, and timestamps without a timezone are hidden. A failed refresh keeps the last successful date with the panel's stale-reading indicator; disconnecting clears it.
 
-A plan end does not confirm automatic renewal or a scheduled payment. Past dates remain as reported. Usage panels show only the time remaining until reset. Grok CLI's `billingPeriodEnd` describes a weekly credit or calendar-month spending period, so the app does not display it as a subscription billing date. Grok Bot, Claude, and Codex also report usage resets through the current integrations; subscription renewal dates are not available through these integrations.
+A plan end does not confirm automatic renewal or a scheduled payment. Past dates remain as reported. Grok, Grok Bot, Claude, and Codex show the time remaining until their reported usage reset. Grok CLI's `billingPeriodEnd` describes a weekly credit or calendar-month spending period, so the app does not display it as a subscription billing date. Subscription renewal dates are not available through these integrations.
 
 ## Connection and credentials
 
 The web app requires HTTPS service URLs, and each integration server must allow the web app's origin through CORS. A public HTTPS page may be unable to call an HTTP address on a private network directly. In that case, use the macOS app or configure an HTTPS relay that you operate. The dashboard server does not store integration keys on your behalf or automatically proxy requests.
 
-Keys are stored in the current device's app settings or the browser's localStorage. Do not include keys entered in Settings or real account responses in issues or screenshots. Devin usage relies on a CLI-compatible query endpoint separate from the official public API, so provider changes may require integration updates. Devin session-status hook support is independent of usage queries.
+TeamClaude and Devin store their keys in the current device's app settings or the browser's localStorage. Do not include keys entered in Settings or real account responses in issues or screenshots. Devin usage relies on a CLI-compatible query endpoint separate from the official public API, so provider changes may require integration updates. Devin session-status hook support is independent of usage queries.

@@ -1,7 +1,4 @@
-/// Same contract as the macOS Keychain store.
-///
-/// Ollama API keys are intentionally unavailable to the web build because the
-/// browser cannot securely retain them and Ollama does not allow dashboard CORS.
+/// Web builds do not support Ollama Cloud usage.
 abstract interface class OllamaApiKeyStore {
   Future<String?> read();
   Future<void> write(String value);
